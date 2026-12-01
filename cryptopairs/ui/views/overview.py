@@ -47,7 +47,14 @@ def _pct(v, d=2, plus=True):
     return "—" if v is None or not np.isfinite(v) else (f"{v:+.{d}f}%" if plus else f"{v:.{d}f}%")
 
 
-_BETAS: dict = {"key": None, "at": 0.0, "val": {}, "busy": False}
+@st.cache_resource(show_spinner=False)
+def _betas_state() -> dict:
+    """Kept across runs: this page script runs afresh on every page load, and a plain module-level dict
+    was reset each time, so the betas were recomputed (~0.5 s of CPU) and shown empty after every load."""
+    return {"key": None, "at": 0.0, "val": {}, "busy": False}
+
+
+_BETAS = _betas_state()
 
 
 def _compute_betas(data_dir: str, coins: tuple[str, ...], extend: bool) -> dict[str, float]:
@@ -85,6 +92,15 @@ def coin_betas(data_dir: str, coins: tuple[str, ...], extend: bool) -> dict[str,
 
         threading.Thread(target=work, daemon=True).start()
     return _BETAS["val"]
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _pnl_correlation(marks_key, pairs: tuple[str, ...], _marks: pd.DataFrame) -> pd.DataFrame:
+    """F.pnl_correlation of the pairs in view. The marks are added once an hour, so it is computed again only
+    when ``marks_key`` (database, window, performance start, the marks' last rowid) or the pairs change, not
+    on each of the bot's writes (~0.15 s of pivot and correlation over 100k+ rows each time)."""
+    m = _marks
+    return F.pnl_correlation(m[m["pair_id"].isin(pairs)] if not m.empty else m)
 
 
 @st.fragment(run_every=W.every(ctx.refresh))
@@ -255,8 +271,7 @@ def live() -> None:
                    "0.25 of a signal.")
     with c2:
         heading("Correlation of hourly PnL between pairs")
-        corr = F.pnl_correlation(d["marks"][d["marks"]["pair_id"].isin(view["pair"])] if not d["marks"].empty
-                                 else d["marks"])
+        corr = _pnl_correlation(d.get("_marks_key"), tuple(sorted(view["pair"])), d["marks"])
         if corr.empty:
             st.caption("Needs at least a day of bars with two or more pairs in a position. A fund watches this to "
                        "avoid several 'independent' pairs that are really one bet.")
@@ -383,6 +398,8 @@ def _actions(r: pd.Series, d: dict) -> None:
     if c[0].button("Open in Pair desk", key=f"ov_desk_{pid}", icon=":material/candlestick_chart:", width="stretch"):
         st.session_state["_focus_pick"] = pid
         st.switch_page("ui/views/pair.py")
+    if W.viewer():  # read-only view: no close or pause
+        return
     sure = c[4].checkbox("Confirm a market close", key=f"ov_conf_{pid}", disabled=not bot_up,
                          help="closes at market now; for maker-first or other sizes use the Pair desk ticket")
     if c[1].button("Close 50%", key=f"ov_half_{pid}", disabled=not (sure and bot_up), width="stretch"):

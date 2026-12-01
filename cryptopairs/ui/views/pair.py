@@ -39,7 +39,8 @@ CANDLES = M.CANDLES
 # at 1h and 4h; 1d carries the whole history since 2023.
 HISTORY_BARS = {"1h": 1500, "4h": 1500, "1d": 2000}
 
-M.prefetch_books((pair["a"], pair["b"]))  # the ticket's preview book loads while the desk draws
+if not W.viewer():  # the ticket's preview book loads while the desk draws (no ticket in the read-only view)
+    M.prefetch_books((pair["a"], pair["b"]))
 
 
 def _state(d: dict) -> tuple[K.PairState | None, dict]:
@@ -274,6 +275,10 @@ def trade() -> None:
     if d["pairs"].empty or pid not in set(d["pairs"]["pair_id"]):
         return
     s, _ = _state(d)
+    if W.viewer():  # read-only view: the position, no ticket and no pause
+        heading("Position")
+        K.position_card(s)
+        return
     left, right = st.columns([5, 7], gap="large")
     with left:
         heading("Order ticket · manual")
@@ -384,21 +389,24 @@ def manage() -> None:
     wi = ctx.what_if.get(pid) or use
     fmt_d = lambda w: "OLS" if w.kalman_delta is None else f"{w.kalman_delta:.0e}"  # noqa: E731
     left, right = st.container(), st.container()
+    cols = (cal, use) if W.viewer() else (cal, use, wi)  # no what-if in the read-only view
     with left:
         st.html(W.params_table([
-            ("Z entry", [f"{w.z_entry:g}" for w in (cal, use, wi)]),
-            ("Z exit", [f"{w.z_exit:g}" for w in (cal, use, wi)]),
-            ("lookback (bars)", [f"{w.lookback}" for w in (cal, use, wi)]),
-            ("Kalman δ", [fmt_d(w) for w in (cal, use, wi)]),
-            ("hedge memory", [L.memory_label(w.kalman_delta, w.lookback) for w in (cal, use, wi)]),
-            ("capital (USDT)", [f"{w.capital:,.0f}" for w in (cal, use, wi)]),
-            ("leverage", [f"{w.leverage:g}x" for w in (cal, use, wi)]),
-        ], ["Calibrated (pairs file)", "In use (bot)", "What-if"]))
+            ("Z entry", [f"{w.z_entry:g}" for w in cols]),
+            ("Z exit", [f"{w.z_exit:g}" for w in cols]),
+            ("lookback (bars)", [f"{w.lookback}" for w in cols]),
+            ("Kalman δ", [fmt_d(w) for w in cols]),
+            ("hedge memory", [L.memory_label(w.kalman_delta, w.lookback) for w in cols]),
+            ("capital (USDT)", [f"{w.capital:,.0f}" for w in cols]),
+            ("leverage", [f"{w.leverage:g}x" for w in cols]),
+        ], ["Calibrated (pairs file)", "In use (bot)", "What-if"][:len(cols)]))
         if ov:
             pending = (ov["params"]["z_entry"], ov["params"]["z_exit"], ov["params"]["lookback"],
                        ov["params"]["kalman_delta"]) != (use.z_entry, use.z_exit, use.lookback, use.kalman_delta)
             st.html(pill("MANUAL OVERRIDE" + (" · PENDING UNTIL THE POSITION CLOSES" if pending else " IN FORCE"), "warn")
                     + '<span style="color:#8b93a5;font-size:.8rem">until reverted or the pairs file is recalibrated</span>')
+    if W.viewer():  # read-only view: the parameters, nothing to apply
+        return
     with right:
         changed = (wi.z_entry, wi.z_exit, wi.lookback, wi.kalman_delta) != (use.z_entry, use.z_exit, use.lookback,
                                                                              use.kalman_delta)
@@ -422,10 +430,14 @@ def manage() -> None:
 
 
 has_lab = L.available(ctx.brief.get("profile"))  # the lab is not offered for a bot calibrated on all the data
-heading("Strategy parameters · calibrated vs in use vs what-if (future trades)")
-p_left, p_right = st.columns([5, 4], gap="large")
-with p_left:
+if W.viewer():  # read-only view: no what-if (it reruns the model on the server) and nothing to apply
+    heading("Strategy parameters · calibrated vs in use")
     manage()
-with p_right:
-    st.markdown("**What-if** · the charts above" + (" and the Backtest lab" if has_lab else "") + " follow these")
-    W.what_if_panel(ctx, pid, columns=2)
+else:
+    heading("Strategy parameters · calibrated vs in use vs what-if (future trades)")
+    p_left, p_right = st.columns([5, 4], gap="large")
+    with p_left:
+        manage()
+    with p_right:
+        st.markdown("**What-if** · the charts above" + (" and the Backtest lab" if has_lab else "") + " follow these")
+        W.what_if_panel(ctx, pid, columns=2)

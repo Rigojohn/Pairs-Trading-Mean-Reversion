@@ -94,8 +94,29 @@ def version(path: Path) -> float:
     return max((p.stat().st_mtime for p in (path, Path(str(path) + "-wal")) if p.exists()), default=0.0)
 
 
-def query(db_path: str, sql: str, params: tuple = ()) -> pd.DataFrame:
+def connect(db_path: str) -> sqlite3.Connection:
+    """A read-only connection to the bot's database.
+
+    The visitors' read-only view mounts the database directory read-only. While the bot runs, its
+    -wal/-shm files are there and SQLite reads them as usual. With the bot stopped and its WAL checkpointed,
+    they are gone and SQLite cannot create them on a read-only mount, so the file would not open; nobody is
+    writing it then, so it is read as immutable."""
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    try:
+        con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        return con
+    except sqlite3.OperationalError:
+        con.close()
+        if Path(str(db_path) + "-wal").exists() or not Path(db_path).exists():
+            raise
+        return sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=5)
+
+
+def query(db_path: str, sql: str, params: tuple = ()) -> pd.DataFrame:
+    try:
+        con = connect(db_path)
+    except sqlite3.Error:  # no database (yet)
+        return pd.DataFrame()
     try:
         return pd.read_sql_query(sql, con, params=params)
     except Exception:  # an older database may not have every table yet
@@ -104,17 +125,82 @@ def query(db_path: str, sql: str, params: tuple = ()) -> pd.DataFrame:
         con.close()
 
 
+def _scalar(db_path: str, sql: str, params: tuple = ()):
+    """One value (None when the table is missing or empty): cheap fingerprints of the history tables."""
+    try:
+        con = connect(db_path)
+    except sqlite3.Error:
+        return None
+    try:
+        row = con.execute(sql, params).fetchone()
+        return row[0] if row else None
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+
+
 def thinned(db_path: str, table: str, where: str, params: tuple, since_ms: int) -> pd.DataFrame:
     """Rows of a live-snapshot table since ``since_ms``: full detail for the last two hours,
-    one row per minute before that (the last of each minute)."""
-    recent = now_ms() - RAW_RECENT
-    old = query(db_path, f"SELECT *, MAX(ts) AS _last FROM {table} WHERE {where} AND ts >= ? AND ts < ? "
-                         f"GROUP BY ts / {THIN_BUCKET}", (*params, since_ms, recent))
+    one row per minute before that (the last of each minute).
+
+    The bot writes every ~5 s, but the thinned part older than two hours only changes once a minute,
+    when its boundary moves on: it is cached per minute (up to 0.5 s of reading on the server for a
+    long history), and only the last two hours are read again on each write."""
+    recent = (now_ms() - RAW_RECENT) // THIN_BUCKET * THIN_BUCKET
+    # The bot's pruning keeps the last row of each minute (store.prune_live), which is what this part
+    # holds anyway; only rows deleted at the front (the first ts) change it within the same minute.
+    first = _scalar(db_path, f"SELECT MIN(ts) FROM {table}")
+    old = _thinned_old(db_path, table, where, params, since_ms, recent, first)
     new = query(db_path, f"SELECT * FROM {table} WHERE {where} AND ts >= ? ORDER BY ts", (*params, max(since_ms, recent)))
     if old.empty:
         return new
-    old = old.drop(columns="_last")
     return pd.concat([old, new], ignore_index=True).sort_values("ts", ignore_index=True)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _thinned_old(db_path: str, table: str, where: str, params: tuple, since_ms: int, until_ms: int,
+                 first_ts) -> pd.DataFrame:
+    old = query(db_path, f"SELECT *, MAX(ts) AS _last FROM {table} WHERE {where} AND ts >= ? AND ts < ? "
+                         f"GROUP BY ts / {THIN_BUCKET}", (*params, since_ms, until_ms))
+    return old.drop(columns="_last") if not old.empty else old
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _marks(db_path: str, since_ms: int, stamp) -> dict[str, pd.DataFrame]:
+    """The per-pair bar-close marks since ``since_ms`` and each pair's last one. The bot adds them once an
+    hour (store.record_marks), so they are read again only when ``stamp`` (the table's last rowid) moves,
+    not on every write: ~0.4 s for 100k+ rows on each one before."""
+    return {
+        "marks": query(db_path, "SELECT * FROM pair_marks WHERE bar_ts >= ? ORDER BY bar_ts", (since_ms,)),
+        "last_marks": query(db_path, "SELECT p.* FROM pair_marks p JOIN (SELECT pair_id, MAX(bar_ts) AS ts "
+                                     "FROM pair_marks GROUP BY pair_id) m ON p.pair_id = m.pair_id AND p.bar_ts = m.ts"),
+    }
+
+
+LIVE_RECENT = 60_000  # the latest live snapshot of every pair is normally in the last write (~5 s ago)
+
+
+def latest_live(db_path: str, pair_ids) -> pd.DataFrame:
+    """Each pair's latest live snapshot (pair_live). The bot writes all its pairs together every ~5 s and
+    keeps a day of them (~1.7M rows for 93 pairs): a GROUP BY over the whole table took ~0.2-0.4 s on each
+    write. Only the last minute is read; a pair missing there (not written lately) is looked up on
+    its own through the primary key, so the result is the same as over the whole table."""
+    top = _scalar(db_path, "SELECT MAX(ts) FROM pair_live")
+    if top is None:
+        return query(db_path, "SELECT * FROM pair_live LIMIT 0")
+    # Plain rows by the ts index, grouped here: with a GROUP BY in SQL, SQLite walks the whole primary key.
+    live = query(db_path, "SELECT * FROM pair_live WHERE ts >= ? ORDER BY ts", (int(top) - LIVE_RECENT,))
+    live = live.drop_duplicates("pair_id", keep="last") if not live.empty else live
+    have = set() if live.empty else set(live["pair_id"])
+    missing = [p for p in pair_ids if p not in have]
+    if missing:
+        older = [query(db_path, "SELECT * FROM pair_live WHERE pair_id = ? ORDER BY ts DESC LIMIT 1", (p,))
+                 for p in missing]
+        older = [o for o in older if not o.empty]
+        if older:
+            live = pd.concat([live, *older], ignore_index=True) if not live.empty else pd.concat(older, ignore_index=True)
+    return live.sort_values("pair_id", ignore_index=True) if not live.empty else live
 
 
 # ------------------------------------------------------------------ loading
@@ -131,6 +217,8 @@ def load_core(db_path: str, version: float, since_ms: int, anchor_ms: int = 0) -
     equity = q("SELECT * FROM equity WHERE bar_ts >= ? ORDER BY bar_ts", (since - HOUR,))
     live = thinned(db_path, "equity_live", "1=1", (), since)
     day0 = q("SELECT ts, session_id, equity FROM equity_live WHERE ts >= ? ORDER BY ts LIMIT 1", (day_start_ms(),))
+    marks_stamp = _scalar(db_path, "SELECT MAX(rowid) FROM pair_marks")
+    marks = _marks(db_path, since - HOUR, marks_stamp)
     d = {
         "sessions": sessions,
         "pairs": pairs,
@@ -139,11 +227,9 @@ def load_core(db_path: str, version: float, since_ms: int, anchor_ms: int = 0) -
         "equity_live": with_capital(live, live["ts"] if len(live) else [], steps, sessions),
         "day_start": with_capital(day0, day0["ts"] if len(day0) else [], steps, sessions),
         "capital_added": steps,
-        "marks": q("SELECT * FROM pair_marks WHERE bar_ts >= ? ORDER BY bar_ts", (since - HOUR,)),
-        "last_marks": q("SELECT p.* FROM pair_marks p JOIN (SELECT pair_id, MAX(bar_ts) AS ts FROM pair_marks "
-                        "GROUP BY pair_id) m ON p.pair_id = m.pair_id AND p.bar_ts = m.ts"),
-        "live": q("SELECT p.* FROM pair_live p JOIN (SELECT pair_id, MAX(ts) AS ts FROM pair_live GROUP BY pair_id) m "
-                  "ON p.pair_id = m.pair_id AND p.ts = m.ts"),
+        "marks": marks["marks"],
+        "last_marks": marks["last_marks"],
+        "live": latest_live(db_path, list(pairs["pair_id"]) if len(pairs) else []),
         "trades": q("SELECT * FROM trades ORDER BY id"),
         "events": q("SELECT * FROM events ORDER BY id DESC LIMIT 500"),
         "kv": q("SELECT * FROM kv"),
@@ -151,6 +237,7 @@ def load_core(db_path: str, version: float, since_ms: int, anchor_ms: int = 0) -
         "heartbeat": q("SELECT MAX(ts) AS ts FROM equity_live"),
         "anchor": None,
         "_key": (db_path, version, since_ms, anchor_ms),  # lets pair_rows reuse its result for the same data
+        "_marks_key": (db_path, since - HOUR, anchor_ms, marks_stamp),  # the marks change once an hour
     }
     if anchor_ms:
         d = rebase(d, anchor_info(db_path, int(anchor_ms), pairs, steps, sessions))
@@ -324,8 +411,12 @@ def with_capital(frame: pd.DataFrame, ts_ms, steps: pd.DataFrame, sessions: pd.D
     if begin and "session_id" in frame:
         b = frame["session_id"].map(begin).to_numpy(dtype=float)
         t = np.where(np.isfinite(b), np.maximum(t, np.nan_to_num(b)), t).astype(np.int64)
-    st_ts, st_cap = steps["ts"].to_numpy(dtype=np.int64), steps["capital"].to_numpy(dtype=float)
-    later = (st_ts[None, :] > t[:, None]) @ st_cap
+    order = np.argsort(steps["ts"].to_numpy(dtype=np.int64), kind="stable")
+    st_ts = steps["ts"].to_numpy(dtype=np.int64)[order]
+    st_cap = steps["capital"].to_numpy(dtype=float)[order]
+    # The capital of the steps after each row: a suffix sum (a rows x steps matrix before, per write).
+    after = np.concatenate([np.cumsum(st_cap[::-1])[::-1], [0.0]])
+    later = after[np.searchsorted(st_ts, t, side="right")]
     return frame.assign(**{col: frame[col].to_numpy(dtype=float) + later})
 
 
@@ -466,9 +557,15 @@ def _pair_rows(d: dict, cfg: dict) -> pd.DataFrame:
     strat_cfg = cfg.get("strategy", {}) or {}
     stop_cfg = strat_cfg.get("stop_loss_pct") or 0.0
     cat_pct = strat_cfg.get("catastrophe_stop_pct")
-    live = d["live"].set_index("pair_id") if not d["live"].empty else pd.DataFrame()
-    marks = d["last_marks"].set_index("pair_id") if not d["last_marks"].empty else pd.DataFrame()
+    # Plain dicts and one split of the trades: per-pair pandas lookups cost ~0.3 s for 93 pairs per write.
+    live = d["live"].set_index("pair_id").to_dict("index") if not d["live"].empty else {}
+    marks = d["last_marks"].set_index("pair_id").to_dict("index") if not d["last_marks"].empty else {}
     trades = d["trades"]
+    by_pair = dict(tuple(trades.groupby("pair_id", sort=False))) if not trades.empty else {}
+    done = trades["exit_ts"].notna() if not trades.empty else None
+    closed_by = dict(tuple(trades[done].groupby("pair_id", sort=False))) if done is not None else {}
+    open_by = dict(tuple(trades[~done].groupby("pair_id", sort=False))) if done is not None else {}
+    none = trades.iloc[:0]
     # From the performance start (load_core's anchor): PnL, realized, fees and funding count from there; the
     # pair's equity, unrealized PnL and stop distances stay the bot's own (they drive its exits and orders).
     anchor = d.get("anchor") or {}
@@ -485,8 +582,7 @@ def _pair_rows(d: dict, cfg: dict) -> pd.DataFrame:
         # The manual exit plan of an open position (dashboard ticket) replaces the pair's rule.
         stop_pct = stop_cfg if st_.get("stop_pct_override") is None else float(st_["stop_pct_override"])
         z_exit = float(r.z_exit) if st_.get("z_exit_override") is None else float(st_["z_exit_override"])
-        src = live.loc[r.pair_id] if r.pair_id in live.index else (
-            marks.loc[r.pair_id] if r.pair_id in marks.index else None)
+        src = live.get(r.pair_id, marks.get(r.pair_id))
         side = int(st_.get("side", 0))
         equity = float(src["equity"]) if src is not None else float(book["cash"])
         val = lambda k: float(src[k]) if src is not None and k in src and pd.notna(src[k]) else np.nan  # noqa: E731
@@ -494,9 +590,9 @@ def _pair_rows(d: dict, cfg: dict) -> pd.DataFrame:
         z = (z_buy + z_sell) / 2
         mark_a, mark_b = val("mid_a"), val("mid_b")
         entry_eq = st_.get("entry_equity")
-        t = trades[trades["pair_id"] == r.pair_id] if not trades.empty else trades
-        closed = t[t["exit_ts"].notna()] if len(t) else t
-        live_trade = t[t["exit_ts"].isna()] if len(t) else t
+        t = by_pair.get(r.pair_id, none) if not trades.empty else trades
+        closed = closed_by.get(r.pair_id, none) if len(t) else t
+        live_trade = open_by.get(r.pair_id, none) if len(t) else t
         manual = bool(len(live_trade)) and "entry_reason" in live_trade and (live_trade["entry_reason"] == "manual").any()
         pnl = equity - float(r.capital) - shift.get(r.pair_id, 0.0)
         unrealized = equity - float(book["cash"]) if side else 0.0

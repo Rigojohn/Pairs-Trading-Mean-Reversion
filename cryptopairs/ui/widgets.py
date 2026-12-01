@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -91,7 +92,24 @@ def context() -> Ctx:
     return ctx
 
 
+# Read-only view for visitors (CRYPTOPAIRS_VIEWER=1): the same pages, live, with no command of any kind.
+# Every button of the dashboard goes through ``send``, which refuses here; the pages also leave the
+# buttons out, and the visitors' container mounts the bot's database read-only (three layers).
+VIEWER_PAGES = ("portfolio", "pair", "journal")
+VIEWER_BOT = os.environ.get("CRYPTOPAIRS_VIEWER_BOT", "kalman_b.db")  # visitors see bot B only (2026-12-01)
+
+
+def viewer() -> bool:
+    return os.environ.get("CRYPTOPAIRS_VIEWER", "").strip().lower() in ("1", "true", "yes")
+
+
+class ReadOnlyView(PermissionError):
+    """A command was attempted in the visitors' read-only view."""
+
+
 def send(db_path: Path, kind: str, pair_id: str | None = None, **payload) -> None:
+    if viewer():
+        raise ReadOnlyView(f"read-only view: the command {kind!r} was not sent")
     cid = submit_command(db_path, kind, pair_id, **payload)
     st.toast(f"Sent to the bot: **{kind}** {pair_id or ''} (#{cid}). It runs within ~2 s.", icon="📨")
 
@@ -106,10 +124,13 @@ def _pair_label(p: dict, overrides: dict) -> str:
 def sidebar(state_dir: Path, log_dir: Path, config_path: Path, data_dir: Path, default_db: str | None) -> Ctx | None:
     """The bot, a compact view menu and the live watchlist (a click picks the focus pair and opens its desk)."""
     dbs = sorted((p.name for p in state_dir.glob("*.db")), key=lambda n: (n != "kalman_b.db", n))  # kalman first
+    if viewer():
+        dbs = [n for n in dbs if n == VIEWER_BOT]  # the other bots are not listed
     with st.sidebar:
         st.html('<div style="font-size:1.15rem;font-weight:700;letter-spacing:.02em">CryptoPairs '
                 '<span style="color:#f0b429">Desk</span></div>'
-                '<div style="color:#8b93a5;font-size:.78rem;margin-bottom:2px">Stat-arb · Binance USDⓈ-M perps</div>')
+                '<div style="color:#8b93a5;font-size:.78rem;margin-bottom:2px">Stat-arb · Binance USDⓈ-M perps'
+                + (' · paper trading' if viewer() else '') + '</div>')  # visitors: simulated orders, not real money
         if not dbs:
             st.warning(f"No bot database in `{state_dir}/` yet. Start the bot first.")
             return None
@@ -117,9 +138,12 @@ def sidebar(state_dir: Path, log_dir: Path, config_path: Path, data_dir: Path, d
         # The chosen bot is also kept in a plain session key: a page switch (a watchlist click opens the
         # Pair desk) resets the widget itself, which sent the user back to the default bot.
         chosen = st.session_state.get("_bot")
-        db_name = st.selectbox("Bot", dbs, index=dbs.index(chosen) if chosen in dbs else idx,
-                               help="state database of a running (or stopped) bot",
-                               label_visibility="collapsed" if len(dbs) == 1 else "visible")
+        if viewer():  # one bot, no picker
+            db_name = dbs[0]
+        else:
+            db_name = st.selectbox("Bot", dbs, index=dbs.index(chosen) if chosen in dbs else idx,
+                                   help="state database of a running (or stopped) bot",
+                                   label_visibility="collapsed" if len(dbs) == 1 else "visible")
         st.session_state["_bot"] = db_name
         db_path = state_dir / db_name
         brief = D.load_brief(str(db_path), D.version(db_path))
@@ -323,10 +347,12 @@ def status_strip(d: dict, ctx: Ctx, curve: pd.Series, rows: pd.DataFrame, capita
         mode = pill("TRADING", "info")
     if age is not None and age >= 60:
         hb = D.to_time(int(D.now_ms() - age * 1000))
-        st.html(f'<div class="down"><b>● The bot is not running</b>: no live data for {ago(age).replace(" ago", "")} '
-                f'(last snapshot {hb:%H:%M:%S} {D.TZ_LABEL} time). Prices, PnL and Z below are frozen at that time, and nothing '
-                f'is traded or protected by stops. Start it in a terminal (no <code>--fresh</code>; positions are kept): '
-                f'<code>python -m cryptopairs --profile {ctx.brief.get("profile") or "kalman"} paper</code></div>')
+        what = (f'<div class="down"><b>● The bot is not running</b>: no live data for {ago(age).replace(" ago", "")} '
+                f'(last snapshot {hb:%H:%M:%S} {D.TZ_LABEL} time). Prices, PnL and Z below are frozen at that time')
+        st.html(what + ('.</div>' if viewer() else  # visitors: no operator instructions
+                        f', and nothing is traded or protected by stops. Start it in a terminal (no <code>--fresh</code>; '
+                        f'positions are kept): <code>python -m cryptopairs --profile {ctx.brief.get("profile") or "kalman"} '
+                        f'paper</code></div>'))
     total = float(curve.iloc[-1]) if len(curve) else float(rows["equity"].sum())
     day0 = F.value_before(curve, D.local_now().normalize(), capital)  # the same "today" as the Overview
     now = D.now_ms()

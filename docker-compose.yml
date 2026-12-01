@@ -70,6 +70,38 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Read-only view for visitors (2026-12-01): the same pages (Portfolio, Pair desk, Journal), live, with no
+  # command of any kind. Three layers: the state is mounted read-only (it cannot write a command even if
+  # asked), CRYPTOPAIRS_VIEWER=1 makes widgets.send refuse, and the pages leave every button out. Capped at
+  # one core so visitors can never slow the bots. Not started by `up -d`: only with the "public" profile,
+  #   docker compose --profile public up -d --build viewer
+  viewer:
+    build: .
+    container_name: cryptopairs-viewer
+    restart: unless-stopped
+    profiles: ["public"]
+    command: ["dashboard", "--no-browser", "--address", "0.0.0.0", "--port", "8501"]
+    ports:
+      - "127.0.0.1:8503:8501"         # published to the internet separately (e.g. Tailscale Funnel), never 8501
+    volumes:
+      - ./state:/app/state:ro
+      - ./config:/app/config:ro
+      - ./data:/app/data:ro
+      - ./runs:/app/runs:ro
+    environment:
+      - TZ=UTC
+      - CRYPTOPAIRS_VIEWER=1
+      - STREAMLIT_SERVER_FILE_WATCHER_TYPE=none
+      - STREAMLIT_CLIENT_SHOW_ERROR_DETAILS=none  # an error shows a generic message, never the code
+    cpus: "1.0"
+    mem_limit: 1g
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # Telegram alerts (2026-10-08): a coin shock, several stops from one coin, a bot that stopped.
   # Reads the bots' databases read-only and Binance's public prices; never trades. The token and
   # the chat id live only on the server, in /opt/cryptopairs/.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID).

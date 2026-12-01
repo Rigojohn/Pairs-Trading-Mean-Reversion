@@ -113,11 +113,17 @@ def pnl_calendar(daily: pd.DataFrame, height: int = 260) -> go.Figure:
     return fig
 
 
+# Above this many pairs the cells are a few pixels wide: no number in each cell (hover shows it). Bot B's
+# 80 x 80 matrix drew 6,400 labels, which froze the browser for ~4 s on every page load (2026-12-01).
+CORR_TEXT_MAX = 20
+
+
 def corr_heatmap(corr: pd.DataFrame, height: int = 360) -> go.Figure:
     labels = [c.replace("USDT", "").replace("_", "/") for c in corr.columns]
+    text = (dict(text=np.round(corr.to_numpy(), 2), texttemplate="%{text}", textfont=dict(size=10))
+            if len(labels) <= CORR_TEXT_MAX else {})
     fig = go.Figure(go.Heatmap(z=corr.to_numpy(), x=labels, y=labels, zmin=-1, zmax=1, zmid=0,
-                               colorscale=[[0, RED], [0.5, "#161c28"], [1, GREEN]],
-                               text=np.round(corr.to_numpy(), 2), texttemplate="%{text}", textfont=dict(size=10),
+                               colorscale=[[0, RED], [0.5, "#161c28"], [1, GREEN]], **text,
                                hovertemplate="%{y} vs %{x}: %{z:.2f}<extra></extra>", colorbar=dict(title="ρ")))
     fig.update_yaxes(autorange="reversed")
     fig.update_layout(height=height, hovermode="closest", margin=dict(l=10, r=10, t=10, b=10))

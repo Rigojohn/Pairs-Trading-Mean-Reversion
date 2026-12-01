@@ -64,6 +64,7 @@ def _reload_updated_code() -> None:
 _reload_updated_code()
 
 from cryptopairs.ui import desk, lab, live, pulse, theme, tv  # noqa: E402 - after the reload above
+from cryptopairs.ui import widgets as W  # noqa: E402
 from cryptopairs.ui.widgets import sidebar  # noqa: E402
 
 VIEWS = Path(__file__).resolve().parent / "ui" / "views"
@@ -105,9 +106,11 @@ def main() -> None:
     pulse.start(str(Path(args.state_dir).resolve()))  # the bot's data version for the smart live refresh
     ctx = sidebar(Path(args.state_dir), Path(args.log_dir), Path(args.config), Path(args.data_dir), args.db)
     lab_ok = ctx is None or lab.available(ctx.brief.get("profile"))  # not for a bot calibrated on all the data (B)
+    # Visitors' read-only view: the other pages are not registered at all, so no URL reaches them.
+    shown = [p for p in PAGES if not W.viewer() or p[3] in W.VIEWER_PAGES]
     pages = [st.Page(VIEWS / f, title=t, icon=i, url_path=u, default=(k == 0),
                      visibility="visible" if u != "lab" or lab_ok else "hidden")
-             for k, (f, t, i, u) in enumerate(PAGES)]
+             for k, (f, t, i, u) in enumerate(shown)]
     page = st.navigation(pages, position="top")
     if ctx is None:
         st.stop()
@@ -115,7 +118,7 @@ def main() -> None:
     # A click on a pair in the sidebar watchlist made it the focus pair; take the user to its desk.
     if st.session_state.pop("_open_desk", False) and page.url_path != "pair":
         st.switch_page(next(p for p in pages if p.url_path == "pair"))
-    if page.url_path == "lab" and not lab_ok:  # e.g. the bot was switched to B while on the lab
+    if page.url_path == "lab" and not lab_ok and len(pages) > 1:  # e.g. the bot was switched to B while on the lab
         st.switch_page(pages[0])
     st.session_state["ctx"] = ctx
     page.run()

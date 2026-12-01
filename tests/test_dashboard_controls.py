@@ -14,6 +14,7 @@ from cryptopairs.core.strategy import FLAT, LONG, PairParams
 from cryptopairs.runtime.commands import CommandProcessor
 from cryptopairs.runtime.risk import RiskManager
 from cryptopairs.runtime.store import StateStore, submit_command
+from cryptopairs.ui import widgets as W
 from tests.conftest import HOUR
 from tests.test_persistence import L, Rig, open_then_crash, spec
 
@@ -575,3 +576,73 @@ def test_a_manual_position_on_a_paused_pair_shows_as_open(tmp_path):
     r = D._pair_rows({k: v for k, v in d.items() if k != "_key"}, {}).iloc[0]
     assert r["position"] == "LONG"
     assert r["status"] == "manual position, auto entries paused, BBB: auto entries paused"
+
+
+# ------------------------------------------------- read-only view for visitors
+def test_send_refuses_in_the_read_only_view(tmp_path, monkeypatch):
+    rig = _populated(tmp_path)
+    monkeypatch.setenv("CRYPTOPAIRS_VIEWER", "1")
+    monkeypatch.setattr(W, "VIEWER_BOT", "paper.db")  # the rig's bot
+    with pytest.raises(W.ReadOnlyView):
+        W.send(rig.db, "close_pair", "AAA_BBB", fraction=1.0, execution="market")
+    assert StateStore(rig.db).query("SELECT * FROM commands") == []
+
+
+@pytest.mark.parametrize("page", ["overview", "pair", "journal"])
+def test_the_read_only_view_has_its_pages_and_no_command_reaches_the_bot(tmp_path, monkeypatch, page):
+    pytest.importorskip("streamlit")
+    rig = _populated(tmp_path)
+    _archive(tmp_path)
+    monkeypatch.setenv("CRYPTOPAIRS_VIEWER", "1")
+    monkeypatch.setattr(W, "VIEWER_BOT", "paper.db")  # the rig's bot
+    at = _app(tmp_path, monkeypatch).run()
+    if page != "overview":
+        at.switch_page(f"ui/views/{page}.py").run()
+    assert not at.exception, at.exception
+    assert any("paper trading" in h.proto.body for h in at.sidebar.get("html"))
+    if page == "pair":
+        assert {"Position", "Z now"} <= {m.label for m in at.metric}  # the desk is all there ...
+        assert not [b for b in at.button if b.key and b.key.startswith(("tk_", "pause_", "resume_", "apply_",
+                                                                         "revert_"))]  # ... with no ticket
+        assert not at.get("form")  # no what-if form
+    # Whatever a visitor presses, the bot receives nothing.
+    for b in list(at.button):
+        at = b.click().run()
+        assert not at.exception, at.exception
+    for cb in list(at.checkbox):
+        cb.check().run()
+    assert StateStore(rig.db).query("SELECT * FROM commands") == []
+
+
+@pytest.mark.parametrize("page", ["backtest", "executions", "controls", "logs"])
+def test_the_read_only_view_does_not_register_the_other_pages(tmp_path, monkeypatch, page):
+    pytest.importorskip("streamlit")
+    _populated(tmp_path)
+    _archive(tmp_path)
+    monkeypatch.setenv("CRYPTOPAIRS_VIEWER", "1")
+    monkeypatch.setattr(W, "VIEWER_BOT", "paper.db")  # the rig's bot
+    at = _app(tmp_path, monkeypatch).run()
+    with pytest.raises(ValueError, match="Could not find a navigation page"):  # not registered: no link, no URL
+        at.switch_page(f"ui/views/{page}.py")
+    monkeypatch.delenv("CRYPTOPAIRS_VIEWER")  # the owner's desk still has it
+    at = _app(tmp_path, monkeypatch).run()
+    at.switch_page(f"ui/views/{page}.py").run()
+    assert not at.exception, at.exception
+
+
+def test_the_read_only_view_shows_bot_b_only(tmp_path, monkeypatch):
+    """Visitors see bot B (kalman_b.db) with no bot picker; bot A (paper.db) is not listed at all."""
+    pytest.importorskip("streamlit")
+    _populated(tmp_path)  # the rig's bot writes paper.db, the file name of bot A on the server
+    _archive(tmp_path)
+    monkeypatch.setenv("CRYPTOPAIRS_VIEWER", "1")
+    assert W.VIEWER_BOT == "kalman_b.db"
+    at = _app(tmp_path, monkeypatch).run()
+    assert not at.exception, at.exception
+    assert not at.sidebar.selectbox  # no bot picker
+    assert any("No bot database" in w.value for w in at.sidebar.warning)  # paper.db is not shown
+    monkeypatch.setattr(W, "VIEWER_BOT", "paper.db")
+    at = _app(tmp_path, monkeypatch).run()
+    assert not at.exception, at.exception
+    assert "Bot" not in [s.label for s in at.sidebar.selectbox]
+    assert len(at.metric) > 0  # its Portfolio page renders

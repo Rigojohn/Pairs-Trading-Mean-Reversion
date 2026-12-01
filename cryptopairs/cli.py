@@ -190,6 +190,9 @@ def cmd_walkforward(cfg: AppConfig, args) -> None:
     out.mkdir(parents=True, exist_ok=True)
     folds = wf.month_folds(args.first, args.last)
     cfg.research.workers = args.workers
+    if args.top:
+        cfg.research.top_n = args.top
+    variants = args.variants.split(",") if args.variants else None
     if args.action == "data":
         df = wf.prepare_data("data", data, last_month=args.last)
         log.info("data in %s: %d symbols (list in %s/meta/universe.csv)", data, len(df), data)
@@ -210,9 +213,9 @@ def cmd_walkforward(cfg: AppConfig, args) -> None:
     if args.action in ("minutes", "run"):
         wf.prefetch_minutes(folds, data, out)
     if args.action in ("simulate", "run"):
-        wf.run_simulation(cfg, folds, data, out, slots=args.slots, workers=args.workers)
+        wf.run_simulation(cfg, folds, data, out, slots=args.slots, workers=args.workers, variants=variants)
     if args.action in ("report", "simulate", "run"):
-        wf.report(cfg, folds, out)
+        wf.report(cfg, folds, out, variants)
         print((out / "summary.txt").read_text())
 
 
@@ -410,6 +413,8 @@ def main(argv: list[str] | None = None) -> None:
     wfp.add_argument("--slots", type=int, default=100, help="a new pair gets 1/slots of the equity")
     wfp.add_argument("--workers", type=int, default=3)
     wfp.add_argument("--month", help="poison: the month to select again without the future")
+    wfp.add_argument("--top", type=int, help="select: pairs kept by the funnel (default research.top_n)")
+    wfp.add_argument("--variants", help="simulate/report: comma-separated, e.g. sharpe (default: all)")
 
     b = sub.add_parser("backtest", help="backtest one pair")
     b.add_argument("a")

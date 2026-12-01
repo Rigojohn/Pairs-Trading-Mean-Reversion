@@ -6,6 +6,8 @@
 
 `Python 3.12` · `200+ tests` · `Binance USDⓈ-M perpetuals, hourly bars` · `paper trading only: no live capital`
 
+**Live dashboard (read-only):** [cryptobot.tail5610d8.ts.net:8443](https://cryptobot.tail5610d8.ts.net:8443): bot B's paper-trading portfolio, pair desk and trade journal, updated every second.
+
 ---
 
 > **Abstract.** We re-implement the pairs-trading framework of Stoikov et al. (2025) on hourly Binance USDⓈ-M perpetual futures and ask how much of its performance survives three steps toward realism: the trading frictions specific to perpetuals, a time-varying hedge ratio, and a rolling, fully out-of-sample evaluation. Under the paper's own assumptions our implementation earns a Sharpe ratio of 2.61 (+48.3%) over March–September 2026, close to the published figures. Bid–ask spread, slippage and funding remove most of this edge. Funding, paid mainly by the short leg, is the largest single cost. A Kalman-filter hedge ratio with maker-first execution lifts the later of two hold-out periods markedly but leaves the earlier one negative. We then re-run the final recipe every month for 48 months (October 2022 – September 2026), over 265 contracts of which 29 have since been delisted. It returns +27.0% in total (6.2% a year), with a Sharpe ratio of 0.54, a Sortino ratio of 0.70 and a maximum drawdown of −35.8%. The mean monthly return is not significantly different from zero (t-test p = 0.31). Returns depend strongly on the regime: −24.6% in 2023, +24.6% in 2025 and +32.4% in the first nine months of 2026. The portfolio is market-neutral on average (daily beta to BTC 0.05) but loses with the market in liquidation cascades. The repository also contains the paper-trading system used to check that live execution matches the backtest.
@@ -341,9 +343,10 @@ flowchart LR
 - **Monitoring.**
   - A multi-page dashboard (portfolio NAV and drawdown, pair desk with live order books, trade journal, backtest lab) reads the database in read-only mode.
   - Its buttons only queue commands (pause, close, flatten, manual orders), which the bot executes and rejects after 120 s.
+  - A public, read-only copy of the dashboard (bot B's portfolio, pair desk and journal) runs in its own container, capped at one CPU core. It mounts the database read-only, its command path refuses, and its pages have no controls.
   - Telegram alerts report price shocks, clusters of stops and a bot that stopped.
 - **Operations.**
-  - Docker Compose runs one service per bot plus the dashboard.
+  - Docker Compose runs one service per bot, the dashboard, the alerts and the public read-only view.
   - More than 200 unit and integration tests cover persistence and crash recovery, execution, the strategy rules and the walk-forward's causality.
 
 ## 8. Reproducing the results

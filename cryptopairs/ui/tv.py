@@ -160,7 +160,7 @@ def chart(spec: dict, key: str, rev: str | None = None, on_older: Callable | Non
     """Show a chart spec (see ui/tvcharts.py); reruns with the same key update it in place.
     ``on_older(ask)``: called before the rerun when the chart asks for older bars (``spec["older"]``)."""
     kw = {"on_older_change": lambda: on_older(_trigger(key, "older"))} if on_older else {}
-    _renderer("chart")(key=key, data={"spec": spec, "rev": rev or key, "tz": D.TZ_NAME}, width="stretch", **kw)
+    _renderer("chart")(key=key, data={"spec": spec, "rev": rev or key, "tz": D.TZ_NAME, "key": key}, width="stretch", **kw)
 
 
 def watchlist(rows: list[dict], focus: str | None, key: str = "watchlist") -> str | None:

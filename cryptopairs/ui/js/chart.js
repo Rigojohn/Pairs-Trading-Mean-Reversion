@@ -395,8 +395,7 @@ function cpRender(LWC, st, data) {
     if (!e.markers) e.markers = LWC.createSeriesMarkers(e.api, []);
     e.markers.setMarkers(e.markList);
   }
-  const panes = st.chart.panes();
-  (spec.panes || []).forEach((f, i) => { if (panes[i]) panes[i].setStretchFactor(f); });
+  cpPanes(st, spec);
   if (st.rev !== data.rev) {
     st.rev = data.rev;
     st.autoFit = true;
@@ -462,6 +461,33 @@ function cpRender(LWC, st, data) {
   else cpOlderLabel(st, "");
 }
 
+// Pane heights. The spec's split (e.g. NAV 3 : drawdown 1.25) is set once, when the chart or its panes
+// are new; it used to be set on every update, which put a separator the user had dragged back within a
+// second. A drag changes the panes' stretch factors; the user's split is saved in the browser per chart
+// and per spec split, so it also stays through a page switch or the next visit.
+function cpPaneStoreKey(st, spec) { return "cpPanes:" + (st.key || "") + ":" + JSON.stringify(spec.panes || []); }
+
+function cpPanes(st, spec) {
+  const panes = st.chart.panes(), want = spec.panes || [];
+  const sig = JSON.stringify([want, panes.length]);
+  if (st.paneSig === sig) return;
+  st.paneSig = sig;
+  st.paneStore = cpPaneStoreKey(st, spec);
+  let f = want;
+  try {
+    const saved = JSON.parse(localStorage.getItem(st.paneStore) || "null");
+    if (Array.isArray(saved) && saved.length === want.length && saved.every((x) => x > 0)) f = saved;
+  } catch (e) { /* storage blocked: the spec's split */ }
+  f.forEach((x, i) => { if (panes[i]) panes[i].setStretchFactor(x); });
+}
+
+function cpPaneSave(st) {
+  if (!st.chart || !st.paneStore) return;
+  const f = st.chart.panes().map((p) => p.getStretchFactor());
+  if (f.length < 2) return;
+  try { localStorage.setItem(st.paneStore, JSON.stringify(f)); } catch (e) { /* storage blocked */ }
+}
+
 export default function (component) {
   const { data, parentElement, setTriggerValue } = component;
   let st = parentElement.__cpTv;
@@ -484,12 +510,18 @@ export default function (component) {
     // With "fit", the chart shows everything until the user zooms or pans; a double-click shows everything again.
     const manual = () => { if (st.fitMode) st.autoFit = false; };
     ["wheel", "mousedown", "touchstart"].forEach((ev) => st.box.addEventListener(ev, manual, { passive: true }));
+    // A drag of a pane separator ends with the pointer released anywhere on the page: keep the split.
+    st.box.addEventListener("pointerdown", () => {
+      const up = () => { window.removeEventListener("pointerup", up); setTimeout(() => cpPaneSave(st), 0); };
+      window.addEventListener("pointerup", up);
+    });
     st.box.addEventListener("dblclick", () => {
       st.autoFit = true;
       if (st.chart) st.chart.timeScale().fitContent();
     });
   }
   st.send = setTriggerValue;  // the latest render's callback
+  st.key = data.key || "";     // names the chart for its saved pane split
   st.box.style.height = ((data.spec && data.spec.height) || 420) + "px";
   cpLWC().then((LWC) => {
     cpRender(LWC, st, data);

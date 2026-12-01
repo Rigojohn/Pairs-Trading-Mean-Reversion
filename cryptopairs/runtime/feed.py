@@ -89,6 +89,22 @@ class CandleStore:
         cl = self._close.get(symbol)
         return cl[-1] if cl else None
 
+    def last_shock(self, symbol: str, end_ts: int, bars: int, pct: float) -> tuple[int, float] | None:
+        """The latest of the ``bars`` bars ending at ``end_ts`` whose close moved at least ``pct``
+        from the previous stored close: (its open time, the move), or None."""
+        ts, cl = self._ts.get(symbol), self._close.get(symbol)
+        if not ts:
+            return None
+        lo = end_ts - (bars - 1) * self.tf_ms
+        for i in range(len(ts) - 1, 0, -1):
+            if ts[i] < lo:
+                break
+            if ts[i] <= end_ts:
+                move = cl[i] / cl[i - 1] - 1.0
+                if abs(move) >= pct:
+                    return ts[i], move
+        return None
+
     def aligned_logs(
         self, a: str, b: str, end_ts: int, n: int, min_n: int | None = None
     ) -> tuple[np.ndarray, np.ndarray] | None:

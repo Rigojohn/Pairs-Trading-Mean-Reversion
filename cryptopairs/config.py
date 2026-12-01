@@ -50,6 +50,12 @@ class StrategyConfig:
     # Refuse entries beyond this |Z|: such values mean a broken relationship or bad data
     # (e.g. a frozen delisting price), not an opportunity. None = no cap (paper).
     max_entry_z: float | None = None
+    # No automatic entries in a pair for shock_pause_hours after one of its coins closed an hour
+    # at least shock_pause_pct away from the previous hour's close (OGN +16% on 2026-10-08).
+    # Exits, stops and manual orders still work. Live bot only: the backtest does not model it.
+    # Backtest 2026-10-09 (P2, 15%/24 h): Sharpe -0.30 -> -0.10 validation, 3.56 -> 4.15 test.
+    shock_pause_pct: float | None = None
+    shock_pause_hours: int = 24
     # Optional overlays (None = off, as in the paper).
     # Emergency stop checked continuously inside the bar (protects against hourly
     # gaps such as BAND +28% in one hour); the regular stop stays at bar close.
@@ -115,6 +121,8 @@ class StrategyConfig:
                 "deactivation_threshold must exceed stop_loss_pct in peak_drawdown mode, "
                 "otherwise the first stop-loss permanently disables the pair"
             )
+        if self.shock_pause_pct is not None and not (0 < self.shock_pause_pct < 1 and self.shock_pause_hours >= 1):
+            raise ValueError("strategy.shock_pause_pct must be in (0, 1) and shock_pause_hours >= 1")
         if self.catastrophe_stop_pct is not None and not self.stop_loss_pct < self.catastrophe_stop_pct < 1:
             raise ValueError("strategy.catastrophe_stop_pct must be between stop_loss_pct and 1")
         if self.z_stop_offset is not None and self.z_stop_offset <= 0:

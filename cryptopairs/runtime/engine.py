@@ -125,6 +125,9 @@ class StrategyEngine:
         self.entries_paused: bool = bool(store.kv_get("entries_paused", False))
         # Coins whose pairs take no automatic entries (e.g. news or a pump on that coin).
         self.paused_coins: set[str] = set(store.kv_get("paused_coins", []) or [])
+        # Automatic pause after a price shock (strategy.shock_pause_pct): {pair_id: {coin, move,
+        # shock_ts, until}}. Recomputed from the candles at every bar; stored for the dashboard.
+        self.shock_paused: dict[str, dict] = dict(store.kv_get("shock_paused", {}) or {})
         # Manual parameter overrides: {pair_id: {"params": {...}, "base": {...}, "ts": ms}}.
         # "base" is the calibration they replaced; a recalibrated pairs file supersedes them.
         self.overrides: dict[str, dict] = dict(store.kv_get("param_overrides", {}) or {})
@@ -231,6 +234,7 @@ class StrategyEngine:
         """
         intents: list[Intent] = []
         async with self._lock:
+            self._update_shock_pauses(bar_ts)
             pending_gross: dict[str, float] = {}
             for pr in self.pairs:
                 if pr.busy:
@@ -289,6 +293,8 @@ class StrategyEngine:
         pr.last_z = (zb, zs)
         if self.entries_paused or s.id in self.paused_pairs or self.coin_paused(s):
             return None  # manual pause: no new entries (exits and stops still run)
+        if s.id in self.shock_paused:
+            return None  # a coin of the pair jumped within the last shock_pause_hours
         side = strat.check_entry(bar_ts, bar_index, zb, zs)
         if side == FLAT:
             return None
@@ -639,6 +645,41 @@ class StrategyEngine:
 
     def coin_paused(self, s: PairSpec) -> bool:
         return coin_of(s.symbol_a) in self.paused_coins or coin_of(s.symbol_b) in self.paused_coins
+
+    def _update_shock_pauses(self, bar_ts: int) -> None:
+        """Pause the automatic entries of every pair whose coin closed an hour at least
+        ``shock_pause_pct`` from the hour before, for ``shock_pause_hours`` bars from that one.
+
+        Stateless: recomputed from the stored candles, so a restart keeps the pause running.
+        """
+        sc = self.cfg.strategy
+        paused: dict[str, dict] = {}
+        if sc.shock_pause_pct is not None:
+            shocks = {}
+            for sym in {x for pr in self.pairs for x in (pr.spec.symbol_a, pr.spec.symbol_b)}:
+                hit = self.feed.candles.last_shock(sym, bar_ts, sc.shock_pause_hours, sc.shock_pause_pct)
+                if hit is not None:
+                    shocks[sym] = hit
+            for pr in self.pairs:
+                hits = [(shocks[x], x) for x in (pr.spec.symbol_a, pr.spec.symbol_b) if x in shocks]
+                if hits:
+                    (ts, move), sym = max(hits)  # the latest shock sets the end of the pause
+                    paused[pr.spec.id] = {"coin": coin_of(sym), "move": move, "shock_ts": ts,
+                                          "until": ts + (sc.shock_pause_hours + 1) * HOUR_MS}
+        started: dict[tuple[str, int], list[str]] = {}
+        for pid, v in paused.items():
+            old = self.shock_paused.get(pid)
+            if old is None or old.get("shock_ts") != v["shock_ts"]:
+                started.setdefault((v["coin"], v["shock_ts"]), []).append(pid)
+        for (coin, ts), pids in started.items():
+            v = paused[pids[0]]
+            self.store.event("shock_pause", None, coin=coin, move=v["move"], shock_ts=ts, until=v["until"],
+                             pairs=sorted(pids))
+            log.info("%s closed an hour %+.1f%%: no automatic entries in %d pair(s) for %d h",
+                     coin, 100 * v["move"], len(pids), sc.shock_pause_hours)
+        if paused != self.shock_paused:
+            self.store.kv_set("shock_paused", paused)
+        self.shock_paused = paused
 
     def pairs_with_coin(self, coin: str) -> int:
         return sum(1 for pr in self.pairs if coin in (coin_of(pr.spec.symbol_a), coin_of(pr.spec.symbol_b)))

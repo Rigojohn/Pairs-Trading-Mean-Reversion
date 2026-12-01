@@ -28,8 +28,9 @@ def value_before(curve: pd.Series, t: pd.Timestamp, default: float) -> float:
     return float(past.iloc[-1]) if len(past) else default
 
 
-def period_returns(curve: pd.Series, capital: float, now: pd.Timestamp) -> pd.DataFrame:
-    """PnL and return for today, yesterday, 7 and 30 days, month to date and since inception."""
+def period_returns(curve: pd.Series, capital: float, now: pd.Timestamp, inception: str = "Since inception") -> pd.DataFrame:
+    """PnL and return for today, yesterday, 7 and 30 days, month to date and since inception (``inception``:
+    that row's name, e.g. "Since 10/10" for a curve that starts at a performance start)."""
     if curve.empty:
         return pd.DataFrame(columns=["period", "from", "PnL", "return %"])
     end = float(curve.iloc[-1])
@@ -47,7 +48,7 @@ def period_returns(curve: pd.Series, capital: float, now: pd.Timestamp) -> pd.Da
     add("7 days", now - pd.Timedelta(days=7), end)
     add("30 days", now - pd.Timedelta(days=30), end)
     add("Month to date", midnight.replace(day=1), end)
-    add("Since inception", curve.index[0], end, base=capital)
+    add(inception, curve.index[0], end, base=capital)
     return pd.DataFrame(rows)
 
 
@@ -113,15 +114,17 @@ def attribution(rows: pd.DataFrame) -> pd.DataFrame:
     """Per pair: total PnL = spread (closed + open) - fees - funding paid.
 
     ``rows`` is ``data.pair_rows``: PnL (equity - capital), unrealized, and the book's
-    cumulative fees and funding paid since the pair started.
+    cumulative fees and funding paid since the pair started (all from the performance start, when there
+    is one: ``unrealized since`` is then the open position's part after it).
     """
     if rows.empty:
         return pd.DataFrame(columns=["pair", "spread closed", "spread open", "fees", "funding", "total"])
     total = rows["PnL"].astype(float)
     fees, funding = rows["fees"].astype(float), rows["funding"].astype(float)
     spread = total + fees + funding
-    out = pd.DataFrame({"pair": rows["pair"], "spread closed": spread - rows["unrealized"].astype(float),
-                        "spread open": rows["unrealized"].astype(float), "fees": -fees, "funding": -funding,
+    open_ = rows["unrealized since" if "unrealized since" in rows else "unrealized"].astype(float)
+    out = pd.DataFrame({"pair": rows["pair"], "spread closed": spread - open_,
+                        "spread open": open_, "fees": -fees, "funding": -funding,
                         "total": total})
     return out.sort_values("total", ignore_index=True)
 

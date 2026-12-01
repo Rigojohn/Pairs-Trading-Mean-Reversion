@@ -17,7 +17,7 @@ page_title("Risk & controls", "The dashboard never trades: buttons queue a comma
 @st.fragment(run_every=W.every(ctx.refresh))
 def live() -> None:
     W.pulse(ctx.db_path, ctx.refresh, "pulse_controls_live")
-    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms)
+    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms, ctx.anchor_ms)
     if d["pairs"].empty:
         st.info("The bot has not saved any pair yet.")
         return

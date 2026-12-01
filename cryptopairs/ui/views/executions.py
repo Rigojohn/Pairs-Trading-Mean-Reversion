@@ -15,14 +15,17 @@ page_title("Execution quality", "Every open/close the bot executed: how much was
 @st.fragment(run_every=W.every(ctx.refresh))
 def live() -> None:
     W.pulse(ctx.db_path, ctx.refresh, "pulse_executions_live")
-    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms)
+    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms, ctx.anchor_ms)
     if d["pairs"].empty:
         st.info("The bot has not saved any pair yet.")
         return
     cfg = D.session_cfg(d)
     rows = D.pair_rows(d, cfg)
     W.status_strip(d, ctx, D.equity_series(d), rows, float(d["pairs"]["capital"].sum()))
-    ex = D.executions(d["events"])
+    ev = d["events"]
+    if ctx.anchor_ms and not ev.empty:  # from the performance start, as the other pages
+        ev = ev[ev["ts"] >= ctx.anchor_ms]
+    ex = D.executions(ev)
     if not ex.empty:
         ex = ex[ex["pair"].isin(ctx.view_pairs)]
     if ex.empty:

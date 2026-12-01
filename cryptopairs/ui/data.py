@@ -28,6 +28,26 @@ HOURS_PER_YEAR = 24 * 365
 TZ_NAME = os.environ.get("CRYPTOPAIRS_TZ", "Europe/Athens")
 TZ = ZoneInfo(TZ_NAME)
 TZ_LABEL = "Athens" if TZ_NAME == "Europe/Athens" else TZ_NAME.split("/")[-1].replace("_", " ")
+# Performance start (local midnight of this date). The pages report NAV, returns, risk ratios and trades from
+# here, with the NAV re-based to the starting capital; there is no switch (user, 2026-12-01). Only the
+# dashboard reads it: the bot, its risk rules and its database are untouched. User, 2026-11-17: the strategy's
+# latest changes had settled by then. CRYPTOPAIRS_REPORTING_START changes it ("" = always the full history).
+REPORTING_START = os.environ.get("CRYPTOPAIRS_REPORTING_START", "2026-10-10")
+
+
+def reporting_start_ms(date: str | None = None) -> int | None:
+    """Epoch ms of the performance start (local midnight), None when there is none."""
+    date = REPORTING_START if date is None else date
+    if not date:
+        return None
+    t = pd.Timestamp(date)
+    return int((t.tz_localize(TZ) if t.tzinfo is None else t).value // 1_000_000)
+
+
+def anchor_available(brief: dict, anchor_ms: int | None) -> bool:
+    """A performance start only means something for a bot that ran before it and still has data after it."""
+    first, last = brief.get("first_start"), brief.get("last_ts")
+    return bool(anchor_ms) and first is not None and last is not None and first < anchor_ms < last
 
 
 def event_ms(ts) -> int:
@@ -99,16 +119,19 @@ def thinned(db_path: str, table: str, where: str, params: tuple, since_ms: int) 
 
 # ------------------------------------------------------------------ loading
 @st.cache_data(ttl=5, show_spinner=False, max_entries=8)
-def load_core(db_path: str, version: float, since_ms: int) -> dict[str, pd.DataFrame]:
+def load_core(db_path: str, version: float, since_ms: int, anchor_ms: int = 0) -> dict[str, pd.DataFrame]:
+    """The bot's tables for the pages. ``since_ms``: the history window of the charts. ``anchor_ms``: the
+    performance start (0 = the full history): NAV, pair PnL and trades are reported from it (see ``rebase``)."""
     q = lambda sql, p=(): query(db_path, sql, p)  # noqa: E731
+    since = max(int(since_ms), int(anchor_ms))
     pairs = q("SELECT * FROM pair_state ORDER BY pair_id")
     sessions = q("SELECT * FROM sessions ORDER BY started_at")
     steps = capital_added(q("SELECT ts, session_id, payload FROM events WHERE kind='session_start' ORDER BY ts"),
                           pairs[["pair_id", "capital"]] if len(pairs) else pd.DataFrame(), sessions)
-    equity = q("SELECT * FROM equity WHERE bar_ts >= ? ORDER BY bar_ts", (since_ms - HOUR,))
-    live = thinned(db_path, "equity_live", "1=1", (), since_ms)
+    equity = q("SELECT * FROM equity WHERE bar_ts >= ? ORDER BY bar_ts", (since - HOUR,))
+    live = thinned(db_path, "equity_live", "1=1", (), since)
     day0 = q("SELECT ts, session_id, equity FROM equity_live WHERE ts >= ? ORDER BY ts LIMIT 1", (day_start_ms(),))
-    return {
+    d = {
         "sessions": sessions,
         "pairs": pairs,
         # NAV curves count capital added later from the start (with_capital): a deposit is not a gain.
@@ -116,7 +139,7 @@ def load_core(db_path: str, version: float, since_ms: int) -> dict[str, pd.DataF
         "equity_live": with_capital(live, live["ts"] if len(live) else [], steps, sessions),
         "day_start": with_capital(day0, day0["ts"] if len(day0) else [], steps, sessions),
         "capital_added": steps,
-        "marks": q("SELECT * FROM pair_marks WHERE bar_ts >= ? ORDER BY bar_ts", (since_ms - HOUR,)),
+        "marks": q("SELECT * FROM pair_marks WHERE bar_ts >= ? ORDER BY bar_ts", (since - HOUR,)),
         "last_marks": q("SELECT p.* FROM pair_marks p JOIN (SELECT pair_id, MAX(bar_ts) AS ts FROM pair_marks "
                         "GROUP BY pair_id) m ON p.pair_id = m.pair_id AND p.bar_ts = m.ts"),
         "live": q("SELECT p.* FROM pair_live p JOIN (SELECT pair_id, MAX(ts) AS ts FROM pair_live GROUP BY pair_id) m "
@@ -126,25 +149,136 @@ def load_core(db_path: str, version: float, since_ms: int) -> dict[str, pd.DataF
         "kv": q("SELECT * FROM kv"),
         "commands": q("SELECT * FROM commands ORDER BY id DESC LIMIT 200"),
         "heartbeat": q("SELECT MAX(ts) AS ts FROM equity_live"),
-        "_key": (db_path, version, since_ms),  # lets pair_rows reuse its result for the same data
+        "anchor": None,
+        "_key": (db_path, version, since_ms, anchor_ms),  # lets pair_rows reuse its result for the same data
     }
+    if anchor_ms:
+        d = rebase(d, anchor_info(db_path, int(anchor_ms), pairs, steps, sessions))
+    return d
 
 
 @st.cache_data(ttl=5, show_spinner=False, max_entries=4)
-def load_nav(db_path: str, version: float) -> dict[str, pd.DataFrame]:
+def load_nav(db_path: str, version: float, anchor_ms: int = 0) -> dict[str, pd.DataFrame]:
     """The whole NAV history for the performance chart: bar-close NAV and the live marks
     (the last two hours in full, one per minute before that), with capital added later
-    counted from the start (``capital_added``)."""
-    live = thinned(db_path, "equity_live", "1=1", (), 0)
+    counted from the start (``capital_added``). With ``anchor_ms``, from there on and re-based
+    so that it starts at the capital (see ``rebase``)."""
+    live = thinned(db_path, "equity_live", "1=1", (), int(anchor_ms))
     sessions = query(db_path, "SELECT id, started_at FROM sessions")
+    caps = query(db_path, "SELECT pair_id, capital FROM pair_state")
     steps = capital_added(query(db_path, "SELECT ts, session_id, payload FROM events WHERE kind='session_start' "
-                                         "ORDER BY ts"),
-                          query(db_path, "SELECT pair_id, capital FROM pair_state"), sessions)
-    hourly = query(db_path, "SELECT bar_ts, session_id, equity FROM equity ORDER BY bar_ts")
+                                         "ORDER BY ts"), caps, sessions)
+    hourly = query(db_path, "SELECT bar_ts, session_id, equity FROM equity WHERE bar_ts >= ? ORDER BY bar_ts",
+                   (int(anchor_ms) - HOUR,))
     hourly = with_capital(hourly, hourly["bar_ts"] + HOUR if len(hourly) else [], steps, sessions)
     live = with_capital(live, live["ts"] if len(live) else [], steps, sessions)
+    if anchor_ms:
+        off = nav_offset(db_path, int(anchor_ms), float(caps["capital"].sum()) if len(caps) else 0.0, steps, sessions)
+        hourly = hourly.assign(equity=hourly["equity"] - off) if len(hourly) else hourly
+        live = live.assign(equity=live["equity"] - off) if not live.empty else live
     return {"hourly": hourly[["bar_ts", "equity"]] if len(hourly) else pd.DataFrame(columns=["bar_ts", "equity"]),
             "live": live[["ts", "equity"]] if not live.empty else pd.DataFrame(columns=["ts", "equity"])}
+
+
+# ------------------------------------------------------ performance start
+def nav_offset(db_path: str, anchor_ms: int, capital: float, steps: pd.DataFrame, sessions: pd.DataFrame) -> float:
+    """The NAV at the performance start minus the capital: what the curves subtract so that they start at
+    the capital. The NAV there is the last bar close at or before it (0 when the bot had none)."""
+    row = query(db_path, "SELECT bar_ts, session_id, equity FROM equity WHERE bar_ts + ? <= ? "
+                         "ORDER BY bar_ts DESC LIMIT 1", (HOUR, anchor_ms))
+    if row.empty:
+        return 0.0
+    row = with_capital(row, row["bar_ts"] + HOUR, steps, sessions)
+    return float(row["equity"].iloc[0]) - capital
+
+
+def anchor_info(db_path: str, anchor_ms: int, pairs: pd.DataFrame, steps: pd.DataFrame,
+                sessions: pd.DataFrame) -> dict:
+    """What re-basing at the performance start needs, all read from the bot's own records at that time:
+    the portfolio's offset, each pair's equity at its last bar close before it, and the fees each pair
+    had paid by then (from the fills)."""
+    caps = dict(zip(pairs["pair_id"], pairs["capital"].astype(float))) if len(pairs) else {}
+    marks = query(db_path, "SELECT m.pair_id, m.equity FROM pair_marks m JOIN (SELECT pair_id, MAX(bar_ts) AS ts "
+                           "FROM pair_marks WHERE bar_ts + ? <= ? GROUP BY pair_id) x "
+                           "ON m.pair_id = x.pair_id AND m.bar_ts = x.ts", (HOUR, anchor_ms))
+    fees = query(db_path, "SELECT o.pair_id, SUM(f.fee) AS fee FROM fills f JOIN orders o ON o.id = f.order_id "
+                          "WHERE f.ts < ? GROUP BY o.pair_id", (anchor_ms,))
+    eq0 = dict(zip(marks["pair_id"], marks["equity"].astype(float))) if len(marks) else {}
+    return {"ms": anchor_ms, "offset": nav_offset(db_path, anchor_ms, sum(caps.values()), steps, sessions),
+            "equity0": eq0, "shift": {p: e - caps[p] for p, e in eq0.items() if p in caps},
+            "fees0": dict(zip(fees["pair_id"], fees["fee"].astype(float))) if len(fees) else {}}
+
+
+def rebase(d: dict, a: dict) -> dict:
+    """The tables of ``load_core`` reported from the performance start ``a["ms"]`` (``anchor_info``).
+
+    NAV (hourly, live, today's first mark) drops what came before and is shifted so that it starts at the
+    capital; each pair's hourly marks are shifted by that pair's PnL before the start. Trades closed before
+    it are left out. A trade open across it ("carried") keeps only what it made after it: its equity at the
+    last bar close before the start is its new base (mark-to-market), its fees are those of the fills from
+    then on, and its funding is split in proportion to the time (funding has no time stamp in the database).
+    ``a["funding0"]`` gets each pair's funding before the start. The bot's own numbers (pair equity, entry
+    equity, stops, the kill switch's peak) are not changed: ``pair_rows`` and the pages apply the shift."""
+    A, off = int(a["ms"]), float(a["offset"])
+    d = dict(d)
+    eq = d["equity"]
+    if len(eq):
+        eq = eq[eq["bar_ts"] + HOUR >= A]
+        d["equity"] = eq.assign(equity=eq["equity"] - off)
+    for k in ("equity_live", "day_start"):
+        f = d[k]
+        if f is not None and not f.empty:
+            f = f[f["ts"] >= A]
+            d[k] = f.assign(equity=f["equity"] - off)
+    m = d["marks"]
+    if len(m):
+        m = m[m["bar_ts"] + HOUR >= A]
+        d["marks"] = m.assign(equity=m["equity"] - m["pair_id"].map(a["shift"]).fillna(0.0))
+    d["trades"], a["funding0"] = carried_trades(d["trades"], A, a["equity0"], a["fees0"])
+    d["anchor"] = a
+    return d
+
+
+def carried_trades(trades: pd.DataFrame, anchor_ms: int, equity0: dict, fees0: dict,
+                   now: int | None = None) -> tuple[pd.DataFrame, dict]:
+    """Trades from the performance start on (see ``rebase``), and each pair's funding before it.
+
+    Adds ``carried`` (opened before the start) and ``pre_spread`` (a carried trade's spread PnL before the
+    start, gross of fees and funding: what its live unrealized PnL still contains). ``pnl``, ``fees``,
+    ``funding`` and ``equity_before`` of a carried trade become those of its part after the start."""
+    if trades is None or trades.empty:
+        return trades, {}
+    t = trades.copy()
+    for c in ("entry_ts", "exit_ts", "pnl", "fees", "funding", "equity_before"):
+        t[c] = pd.to_numeric(t[c], errors="coerce")
+    t[["fees", "funding"]] = t[["fees", "funding"]].fillna(0.0)
+    entry = t["entry_ts"].map(event_ms).astype(float)
+    exit_ = t["exit_ts"].map(lambda x: event_ms(x) if pd.notna(x) else np.nan).astype(float)
+    before = exit_ < anchor_ms
+    funding0 = t[before].groupby("pair_id")["funding"].sum().to_dict()
+    fees_closed = t[before].groupby("pair_id")["fees"].sum().to_dict()
+    t, entry, exit_ = t[~before].copy(), entry[~before], exit_[~before]
+    t["carried"] = entry < anchor_ms
+    t["pre_spread"] = 0.0
+    now = now_ms() if now is None else now
+    for i in t.index[t["carried"]]:
+        pid = t.at[i, "pair_id"]
+        e0 = equity0.get(pid)
+        if e0 is None or pd.isna(t.at[i, "equity_before"]):  # no mark before the start: nothing to split by
+            continue
+        pre = e0 - float(t.at[i, "equity_before"])
+        end = exit_[i] if np.isfinite(exit_[i]) else now
+        share = min(1.0, max(0.0, (anchor_ms - entry[i]) / (end - entry[i]))) if end > entry[i] else 1.0
+        fund_pre = float(t.at[i, "funding"]) * share
+        fee_pre = min(max(fees0.get(pid, 0.0) - fees_closed.get(pid, 0.0), 0.0), float(t.at[i, "fees"]))
+        t.at[i, "fees"] -= fee_pre
+        t.at[i, "funding"] -= fund_pre
+        if pd.notna(t.at[i, "pnl"]):
+            t.at[i, "pnl"] -= pre
+        t.at[i, "equity_before"] = e0
+        t.at[i, "pre_spread"] = pre + fee_pre + fund_pre
+        funding0[pid] = funding0.get(pid, 0.0) + fund_pre
+    return t, funding0
 
 
 def capital_added(starts: pd.DataFrame, caps: pd.DataFrame, sessions: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -219,7 +353,9 @@ def load_brief(db_path: str, version: float) -> dict:
                             "strategy FROM pair_state ORDER BY pair_id")
     sessions = query(db_path, "SELECT profile, config, started_at FROM sessions ORDER BY started_at")
     kv = query(db_path, "SELECT * FROM kv")
-    out = {"pairs": [], "profile": None, "config": {}, "overrides": {}, "first_start": None}
+    last = query(db_path, "SELECT MAX(ts) AS ts FROM equity_live")
+    out = {"pairs": [], "profile": None, "config": {}, "overrides": {}, "first_start": None,
+           "last_ts": int(last["ts"].iloc[0]) if len(last) and pd.notna(last["ts"].iloc[0]) else None}
     for r in pairs.itertuples():
         side = int(json.loads(r.strategy).get("side", 0))
         delta = None if r.kalman_delta is None or pd.isna(r.kalman_delta) else float(r.kalman_delta)
@@ -320,8 +456,8 @@ def pair_rows(d: dict, cfg: dict) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=10, show_spinner=False, max_entries=16)
-def _pair_rows_cached(db_path: str, version: float, since_ms: int, stop, cat) -> pd.DataFrame:
-    d = dict(load_core(db_path, version, since_ms))
+def _pair_rows_cached(db_path: str, version: float, since_ms: int, anchor_ms: int, stop, cat) -> pd.DataFrame:
+    d = dict(load_core(db_path, version, since_ms, anchor_ms))
     d.pop("_key", None)
     return _pair_rows(d, {"strategy": {"stop_loss_pct": stop, "catastrophe_stop_pct": cat}})
 
@@ -333,11 +469,16 @@ def _pair_rows(d: dict, cfg: dict) -> pd.DataFrame:
     live = d["live"].set_index("pair_id") if not d["live"].empty else pd.DataFrame()
     marks = d["last_marks"].set_index("pair_id") if not d["last_marks"].empty else pd.DataFrame()
     trades = d["trades"]
+    # From the performance start (load_core's anchor): PnL, realized, fees and funding count from there; the
+    # pair's equity, unrealized PnL and stop distances stay the bot's own (they drive its exits and orders).
+    anchor = d.get("anchor") or {}
+    shift, fees0, funding0 = (anchor.get(k) or {} for k in ("shift", "fees0", "funding0"))
     kv = kv_dict(d)
     paused = set(kv.get("paused_pairs", []) or [])
     paused_coins = set(kv.get("paused_coins", []) or [])
     overrides = kv.get("param_overrides") or {}
     now = now_ms()
+    shock = {k: v for k, v in (kv.get("shock_paused") or {}).items() if (v.get("until") or 0) > now}
     rows = []
     for r in d["pairs"].itertuples():
         st_, book = json.loads(r.strategy), json.loads(r.book)
@@ -357,6 +498,10 @@ def _pair_rows(d: dict, cfg: dict) -> pd.DataFrame:
         closed = t[t["exit_ts"].notna()] if len(t) else t
         live_trade = t[t["exit_ts"].isna()] if len(t) else t
         manual = bool(len(live_trade)) and "entry_reason" in live_trade and (live_trade["entry_reason"] == "manual").any()
+        pnl = equity - float(r.capital) - shift.get(r.pair_id, 0.0)
+        unrealized = equity - float(book["cash"]) if side else 0.0
+        pre_spread = (float(live_trade["pre_spread"].iloc[-1]) if side and len(live_trade) and "pre_spread" in live_trade
+                      else 0.0)
         qa, qb = float(book["qty_a"]), float(book["qty_b"])
         alpha, beta, sigma = st_.get("alpha"), st_.get("beta"), st_.get("sigma")
         spread_now = val("spread_u")
@@ -368,8 +513,10 @@ def _pair_rows(d: dict, cfg: dict) -> pd.DataFrame:
             "pair": r.pair_id, "a": r.symbol_a.split("/")[0], "b": r.symbol_b.split("/")[0],
             "sym_a": r.symbol_a, "sym_b": r.symbol_b,
             "position": SIDE[side], "side": side, "equity": equity, "capital": float(r.capital),
-            "PnL": equity - r.capital, "PnL %": 100 * (equity / r.capital - 1) if r.capital else np.nan,
-            "unrealized": equity - float(book["cash"]) if side else 0.0,
+            "PnL": pnl, "PnL %": 100 * pnl / r.capital if r.capital else np.nan,
+            "unrealized": unrealized,
+            # the spread PnL of the open position made since the performance start (= unrealized, unless carried)
+            "unrealized since": unrealized - pre_spread,
             "unrealized %": 100 * (equity - float(book["cash"])) / entry_eq if side and entry_eq else np.nan,
             "Z now": z, "z_buy": z_buy, "z_sell": z_sell, "Z entry": float(r.z_entry), "Z exit": float(r.z_exit),
             "exit plan": st_.get("z_exit_override") is not None or st_.get("stop_pct_override") is not None,
@@ -381,13 +528,17 @@ def _pair_rows(d: dict, cfg: dict) -> pd.DataFrame:
             "beta": beta, "sigma": sigma, "spread entry": spread_entry, "spread now": spread_now,
             "trades": len(closed), "wins": int((closed["pnl"] > 0).sum()) if len(closed) else 0,
             "realized": float(closed["pnl"].sum()) if len(closed) else 0.0,
-            "funding": float(book.get("funding_paid", 0.0)), "fees": float(book.get("fees_paid", 0.0)),
+            "funding": float(book.get("funding_paid", 0.0)) - funding0.get(r.pair_id, 0.0),
+            "fees": float(book.get("fees_paid", 0.0)) - fees0.get(r.pair_id, 0.0),
             "override": r.pair_id in overrides, "paused": r.pair_id in paused, "coin paused": coins_off,
+            "shock paused": r.pair_id in shock,
             # A pause only stops the bot's own entries: a manual position next to it is open and managed.
             "status": ", ".join(x for x in (
                 "manual position" if side and manual else "",
                 "auto entries paused" if r.pair_id in paused else "",
                 f"{coins_off}: auto entries paused" if coins_off else "",
+                (f"{shock[r.pair_id]['coin']} {100 * shock[r.pair_id]['move']:+.0f}% in 1 h: auto entries paused "
+                 f"until {clock(shock[r.pair_id]['until'])}") if r.pair_id in shock else "",
                 "deactivated" if st_.get("deactivated") else "",
                 "cooldown" if (st_.get("cooldown_until") or -1) > now else "",
                 "override" if r.pair_id in overrides else "",
@@ -478,10 +629,13 @@ def journal(d: dict, rows: pd.DataFrame, realtime: pd.DataFrame | None = None) -
     Closed: PnL with fees and funding (+ received, − paid), the Z at the exit (exit prices under the
     position's own fit) and why it closed (an exit between bar closes is the bot's instant exit, from its
     ``realtime_exit`` event; ``realtime``: those events, ts and pair_id, else the recent ones in ``d``).
-    Open: the live unrealized PnL and the Z now."""
+    Open: the live unrealized PnL and the Z now.
+    From a performance start (``d["anchor"]``), a trade open across it counts only what it made after it
+    (``rebase``) and its ``note`` says so."""
     t = d["trades"]
+    anchor = d.get("anchor")
     cols = ["id", "pair", "side", "status", "origin", "entry", "exit", "hours", "Z entry", "Z exit / now", "exit reason",
-            "PnL", "PnL %", "fees", "funding", "entry_day"]
+            "PnL", "PnL %", "fees", "funding", *(["note"] if anchor else []), "entry_day"]
     if t is None or t.empty:
         return pd.DataFrame(columns=cols)
     t = t.copy()
@@ -515,7 +669,8 @@ def journal(d: dict, rows: pd.DataFrame, realtime: pd.DataFrame | None = None) -
             label = EXIT_LABEL.get(reason, str(reason).replace("_", " "))
         else:
             lr = live.loc[r.pair_id] if r.pair_id in live.index else None
-            pnl = float(lr["unrealized"]) if lr is not None and int(lr["side"]) == int(r.side) else np.nan
+            col = "unrealized since" if lr is not None and "unrealized since" in lr else "unrealized"
+            pnl = float(lr[col]) if lr is not None and int(lr["side"]) == int(r.side) else np.nan
             z_out = float(lr["Z now"]) if lr is not None else np.nan
             fees, funding, label = (-r.fees if pd.notna(r.fees) else np.nan), np.nan, "open"
         end = exit_ if closed else now
@@ -525,6 +680,8 @@ def journal(d: dict, rows: pd.DataFrame, realtime: pd.DataFrame | None = None) -
             "Z exit / now": z_out, "exit reason": label, "PnL": pnl,
             "PnL %": 100 * pnl / r.equity_before if r.equity_before and pd.notna(pnl) else np.nan,
             "fees": fees, "funding": funding,
+            "note": ("PnL since inception" if anchor and bool(getattr(r, "carried", False))
+                     else ""),
         })
     j = pd.DataFrame(out)
     j["entry_day"] = to_time(j["entry"]).dt.date

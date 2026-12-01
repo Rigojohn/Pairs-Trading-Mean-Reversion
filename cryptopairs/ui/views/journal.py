@@ -58,7 +58,7 @@ def _colour(v):
 @st.fragment(run_every=W.every(ctx.refresh))
 def live() -> None:
     W.pulse(ctx.db_path, ctx.refresh, "pulse_journal_live")
-    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms)
+    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms, ctx.anchor_ms)
     if d["pairs"].empty:
         st.info("The bot has not saved any pair yet.")
         return
@@ -98,6 +98,9 @@ def live() -> None:
                 "Z exit / now", help="closed: the Z at the exit prices under the position's own fit; open: the Z now"),
             "PnL": st.column_config.NumberColumn("PnL", help="USDT. Closed: after fees and funding. Open: unrealized now"),
             "PnL %": st.column_config.NumberColumn("PnL %", help="of the pair's equity at the entry"),
+            "note": st.column_config.TextColumn(
+                "note", help="a trade open at inception counts only what it made after it: its value "
+                             "then is its base (PnL, PnL %, fees; funding split by time)"),
             "exit reason": st.column_config.TextColumn(
                 "exit reason", width=165, help="exit signal · hourly = at a bar close; · instant = within seconds of the crossing "
                                     "(realtime exits, bot B); stop-loss; manual = from the order ticket"),

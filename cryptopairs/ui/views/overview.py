@@ -90,7 +90,7 @@ def coin_betas(data_dir: str, coins: tuple[str, ...], extend: bool) -> dict[str,
 @st.fragment(run_every=W.every(ctx.refresh))
 def live() -> None:
     W.pulse(ctx.db_path, ctx.refresh, "pulse_overview_live")
-    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms)
+    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms, ctx.anchor_ms)
     if d["pairs"].empty:
         st.info("The bot has not saved any pair yet.")
         return
@@ -102,9 +102,11 @@ def live() -> None:
     kv = D.kv_dict(d)
     nav = float(curve.iloc[-1]) if len(curve) else float(rows["equity"].sum())
     view = rows[rows["pair"].isin(ctx.view_pairs)]
-    # Full history for returns by period (the window only limits the charts).
-    full = D.equity_series(D.load_core(str(ctx.db_path), D.version(ctx.db_path), 0)) if ctx.since_ms else curve
-    rets = F.period_returns(full, capital, D.local_now())
+    # Full history for returns by period (the window only limits the charts), from the performance start if any.
+    full = (D.equity_series(D.load_core(str(ctx.db_path), D.version(ctx.db_path), 0, ctx.anchor_ms))
+            if ctx.since_ms > ctx.anchor_ms else curve)
+    inception = "Since inception"
+    rets = F.period_returns(full, capital, D.local_now(), inception)
     ret = {r["period"]: r for r in rets.to_dict("records")}
     risk = F.risk_stats(d["equity"]["equity"].to_numpy(dtype=float) if not d["equity"].empty else np.empty(0), curve)
     trades = d["trades"]
@@ -117,7 +119,9 @@ def live() -> None:
     ex = D.exposure(rows)
     betas = coin_betas(str(ctx.data_dir), tuple(sorted(ex.index)), not M.offline()) if len(ex) else {}
     beta_usd, cover = F.market_beta(ex["net"] if len(ex) else pd.Series(dtype=float), betas)
-    peak = kv.get("risk.peak_equity") or nav
+    # The kill switch works on the bot's real equity; from a performance start the curves are shifted by ``off``.
+    off = float((d.get("anchor") or {}).get("offset", 0.0))
+    peak = kv.get("risk.peak_equity") or nav + off
     kill_dd = (cfg.get("risk", {}) or {}).get("portfolio_max_drawdown", 0.25)
     info = dict(delta_color="off", delta_arrow="off")
 
@@ -125,22 +129,25 @@ def live() -> None:
         return (f"{r['PnL']:+,.2f}", _pct(r["return %"])) if r else ("—", None)
 
     att = F.attribution(rows)
-    _performance(d, capital, nav, peak * (1 - kill_dd), trades, rets, att)
+    _performance(d, capital, nav, peak * (1 - kill_dd) - off, trades, rets, att, inception)
 
     heading("Risk & book")
     g = W.kpis("fund")
-    g.metric("NAV", f"{nav:,.2f}", _pct(100 * (nav / capital - 1)), help=f"starting capital {capital:,.2f} USDT")
-    for name, label in (("Today", "Today"), ("Month to date", "Month to date"), ("Since inception", "Since inception")):
+    g.metric("NAV", f"{nav:,.2f}", _pct(100 * (nav / capital - 1)),
+             help=f"starting capital {capital:,.2f} USDT" + (f" at inception (the bot's own equity is {nav + off:,.2f})"
+                                                             if ctx.anchor_ms else ""))
+    for name, label in (("Today", "Today"), ("Month to date", "Month to date"), (inception, inception)):
         v, dlt = money(ret.get(name))
-        g.metric(label, v, dlt, help=f"PnL in USDT since {ret[name]['from']:%d/%m %H:%M}" if name in ret else None)
-    g.metric(f"Sharpe {ctx.window}", f"{risk['sharpe']:.2f}" if np.isfinite(risk["sharpe"]) else "—",
+        g.metric(label, v, dlt, help=(None if name not in ret else "PnL in USDT since inception" if name == inception
+                                    else f"PnL in USDT since {ret[name]['from']:%d/%m %H:%M}"))
+    g.metric(f"Sharpe {ctx.span}", f"{risk['sharpe']:.2f}" if np.isfinite(risk["sharpe"]) else "—",
              f"Sortino {risk['sortino']:.2f}" if np.isfinite(risk["sortino"]) else f"{risk['hours']} h of data", **info,
              help="annualised (√8760) from hourly bar-close NAV; needs ≥ 24 bars and means little before a few weeks")
     g.metric("Volatility", _pct(100 * risk["vol"], 1, plus=False) if np.isfinite(risk["vol"]) else "—", "annualised",
              **info)
-    g.metric(f"Max DD {ctx.window}", _pct(100 * risk["max_dd"]) if np.isfinite(risk["max_dd"]) else "—",
+    g.metric(f"Max DD {ctx.span}", _pct(100 * risk["max_dd"]) if np.isfinite(risk["max_dd"]) else "—",
              f"now {_pct(100 * risk['dd_now'])}" if np.isfinite(risk["dd_now"]) else None, **info)
-    head = 100 * (nav / (peak * (1 - kill_dd)) - 1)
+    head = 100 * ((nav + off) / (peak * (1 - kill_dd)) - 1)
     g.metric("Kill switch", "TRIGGERED" if kv.get("risk.kill_switch") else f"{head:.1f}% away",
              f"at {peak * (1 - kill_dd):,.2f} ({kill_dd:.0%} below peak)", **info)
 
@@ -257,7 +264,8 @@ def live() -> None:
             LIVE.chart(C.corr_heatmap(corr), key="ov_corr")
 
 
-def _hero(pts: pd.DataFrame, nav: float, capital: float, rets: pd.DataFrame, episodes: pd.DataFrame) -> None:
+def _hero(pts: pd.DataFrame, nav: float, capital: float, rets: pd.DataFrame, episodes: pd.DataFrame,
+          inception: str = "Since inception") -> None:
     """One line with the numbers a fund reads first: NAV, today, the high-water mark, drawdowns."""
     cls = lambda v: "pos" if v > 0 else ("neg" if v < 0 else "")  # noqa: E731
     pnl = nav - capital
@@ -277,7 +285,7 @@ def _hero(pts: pd.DataFrame, nav: float, capital: float, rets: pd.DataFrame, epi
 
     cells = [
         f'<div class="ph main"><span class="k">NAV · USDT</span><b>{nav:,.2f}</b>'
-        f'<span class="s {cls(pnl)}">{pnl:+,.2f} ({pct:+.2f}%) since inception</span></div>',
+        f'<span class="s {cls(pnl)}">{pnl:+,.2f} ({pct:+.2f}%) {inception.lower()}</span></div>',
         cell(f"Today · {D.TZ_LABEL}", f"{r_pnl:+,.2f}", f"{r_pct:+.2f}% since midnight" if np.isfinite(r_pct) else "—",
              cls(r_pnl)),
         cell("High-water mark", f"{hwm:,.2f}",
@@ -294,9 +302,9 @@ def _hero(pts: pd.DataFrame, nav: float, capital: float, rets: pd.DataFrame, epi
 
 
 def _performance(d: dict, capital: float, nav: float, kill_level: float, trades: pd.DataFrame,
-                 rets: pd.DataFrame, att: pd.DataFrame) -> None:
+                 rets: pd.DataFrame, att: pd.DataFrame, inception: str = "Since inception") -> None:
     """NAV and drawdown over a chosen range, the deepest drawdowns, returns and PnL attribution."""
-    nd = D.load_nav(str(ctx.db_path), D.version(ctx.db_path))
+    nd = D.load_nav(str(ctx.db_path), D.version(ctx.db_path), ctx.anchor_ms)
     pts = F.nav_points(nd["hourly"], nd["live"])
     now = D.now_ms()
     auto = F.default_timeframe(pts, now)
@@ -304,10 +312,12 @@ def _performance(d: dict, capital: float, nav: float, kill_level: float, trades:
     start, end, step = F.timeframe_window(pts, tf, now)
     if not d["sessions"].empty:  # the paper's first session: earlier bar closes only restate the starting capital
         start = max(start, int(d["sessions"]["started_at"].min()))
+    if ctx.anchor_ms:  # the performance start: the curve begins there, at the capital
+        start = max(start, ctx.anchor_ms)
     offset = int(pd.Timestamp.now(tz=D.TZ).utcoffset().total_seconds() * 1000)
     grid = F.nav_grid(pts, start, end, step, offset, capital)
     episodes = F.drawdown_episodes(pts, capital)
-    _hero(pts, nav, capital, rets, episodes)
+    _hero(pts, nav, capital, rets, episodes, inception)
     bar = st.container(horizontal=True, gap="medium", vertical_alignment="center")
     bar.segmented_control("Timeframe", list(F.TIMEFRAMES), default=auto, key="ov_tf", required=True,
                           label_visibility="collapsed",
@@ -315,7 +325,9 @@ def _performance(d: dict, capital: float, nav: float, kill_level: float, trades:
                                "(as in TradingView), scroll left for the rest, double-click for the whole history")
     show = bar.toggle("Closed trades on the chart", value=True, key="ov_show_trades")
     coarse = (f" (coarsened to {step // 60_000} min: the history is long)" if step > F.TIMEFRAMES[tf] else "")
-    bar.caption(f"from the start of paper trading, {D.to_time(start):%d/%m %H:%M}, to now · one point = {tf}{coarse} · "
+    origin = ("since inception, at the capital" if ctx.anchor_ms
+              else f"from the start of paper trading, {D.to_time(start):%d/%m %H:%M}")
+    bar.caption(f"{origin}, to now · one point = {tf}{coarse} · "
                 "opens on the latest points (less time on a finer timeframe) · scroll left for earlier, "
                 "double-click for everything · a gap = the bot was not running · dotted = high-water mark · "
                 f"times {D.TZ_LABEL}")
@@ -326,7 +338,7 @@ def _performance(d: dict, capital: float, nav: float, kill_level: float, trades:
                                max_dd=F.range_max_drawdown(pts, start, end, peak_before))
     if grid["nav"].notna().sum() < 2:
         st.info("The NAV curve appears a few seconds after the bot starts.")
-    TV.chart(spec, key="ov_perf", rev=f"perf-{tf}")
+    TV.chart(spec, key="ov_perf", rev=f"perf-{tf}-{ctx.anchor_ms}")
 
     a, b, c = st.columns([5, 4, 4], gap="medium")
     with a:

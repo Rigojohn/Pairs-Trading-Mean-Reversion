@@ -150,7 +150,7 @@ def _chart(s: K.PairState, p: dict, trades: pd.DataFrame, view: str, tf: str, re
 @st.fragment(run_every=W.every(ctx.refresh))
 def desk() -> None:
     W.pulse(ctx.db_path, ctx.refresh, "pulse_pair_desk")
-    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms)
+    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms, ctx.anchor_ms)
     if d["pairs"].empty or pid not in set(d["pairs"]["pair_id"]):
         st.info("This pair is not in the selected bot.")
         return
@@ -215,7 +215,7 @@ def _ask_older(ask: dict | None) -> None:
 @st.fragment(run_every=W.every(ctx.refresh))
 def chart_panel() -> None:
     W.pulse(ctx.db_path, ctx.refresh, "pulse_pair_chart_panel")
-    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms)
+    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms, ctx.anchor_ms)
     if d["pairs"].empty or pid not in set(d["pairs"]["pair_id"]):
         return
     s, p = _state(d)
@@ -270,7 +270,7 @@ chart_panel()
 @st.fragment(run_every=W.every(ctx.refresh))
 def trade() -> None:
     W.pulse(ctx.db_path, ctx.refresh, "pulse_pair_trade")
-    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms)
+    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms, ctx.anchor_ms)
     if d["pairs"].empty or pid not in set(d["pairs"]["pair_id"]):
         return
     s, _ = _state(d)
@@ -301,7 +301,7 @@ trade()
 
 @st.fragment(run_every=60 if ctx.refresh else None)
 def profile() -> None:
-    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms)
+    d = D.load_core(str(ctx.db_path), D.version(ctx.db_path), ctx.since_ms, ctx.anchor_ms)
     if d["pairs"].empty or pid not in set(d["pairs"]["pair_id"]):
         return
     s, _ = _state(d)

@@ -43,6 +43,13 @@ class Ctx:
     refresh: int
     leverage: float
     what_if: dict[str, WhatIf] = field(default_factory=dict)
+    anchor_ms: int = 0  # performance start (data.REPORTING_START); 0 = the full history
+
+    @property
+    def span(self) -> str:
+        """The history window's name for the KPIs ('All' from the performance start is 'since inception':
+        the dashboard names the start "inception", never by its date; user, 2026-12-01)."""
+        return "since inception" if self.anchor_ms and self.window == "All" else self.window
 
     def pair(self, pair_id: str | None) -> dict | None:
         return next((p for p in self.brief["pairs"] if p["id"] == pair_id), None)
@@ -119,6 +126,7 @@ def sidebar(state_dir: Path, log_dir: Path, config_path: Path, data_dir: Path, d
         if not brief["pairs"]:
             st.info("The bot has not saved any pair yet.")
             return None
+        anchor_ms = _performance_start(brief)
         overrides = brief.get("overrides") or {}
         ids = [p["id"] for p in brief["pairs"]]
         ordered = sorted(brief["pairs"], key=lambda p: (p["side"] == 0, p["id"]))
@@ -147,15 +155,23 @@ def sidebar(state_dir: Path, log_dir: Path, config_path: Path, data_dir: Path, d
         leverage = float((brief.get("config", {}).get("strategy") or {}).get("leverage") or 1.0)
         days = WINDOWS[window]
         since_ms = (D.now_ms() - days * 24 * D.HOUR) // 60_000 * 60_000 if days else 0
-        _watchlist(db_path, since_ms, int(refresh), focus)
+        _watchlist(db_path, since_ms, int(refresh), focus, anchor_ms)
         st.caption(f"Profile **{brief.get('profile') or '?'}** · decisions on each hourly close · live marks every "
                    f"~5 s · times {D.TZ_LABEL}")
     return Ctx(
         state_dir=state_dir, db_path=db_path, log_path=log_dir / f"{db_path.stem}.log", config_path=config_path,
         data_dir=data_dir, brief=brief, focus=focus, view_pairs=view_pairs or ids, window=window,
         since_ms=since_ms, refresh=int(refresh), leverage=leverage,
-        what_if=st.session_state.setdefault("what_if", {}),
+        what_if=st.session_state.setdefault("what_if", {}), anchor_ms=anchor_ms,
     )
+
+
+def _performance_start(brief: dict) -> int:
+    """The performance start (data.REPORTING_START), fixed: no switch, and the pages call it "inception"
+    (user, 2026-12-01). Applies only to a bot that ran before the start and still runs after it; otherwise 0
+    (its whole history)."""
+    a_ms = D.reporting_start_ms()
+    return int(a_ms) if D.anchor_available(brief, a_ms) else 0
 
 
 def market_data(pairs: pd.DataFrame) -> dict[str, dict]:
@@ -202,18 +218,18 @@ def watchlist_rows(rows: pd.DataFrame, pending: set[str], trades: pd.DataFrame |
                     "ze": float(r["Z entry"]), "to_entry": num(r.get("to entry")), "pnl": num(r["PnL"]),
                     "last": lt["pnl"] if lt else None, "last_tip": tip,
                     "upnl": num(r["unrealized"]), "status": r["status"],
-                    "paused": bool(r["paused"]) or bool(r.get("coin paused")),
+                    "paused": bool(r["paused"]) or bool(r.get("coin paused")) or bool(r.get("shock paused")),
                     "override": bool(r["override"]), "plan": bool(r.get("exit plan")), "busy": r["pair"] in pending})
     key = lambda x: ((0, -(x["upnl"] or 0.0)) if x["side"] else  # noqa: E731
                      (1, x["to_entry"] if x["to_entry"] is not None else math.inf))
     return sorted(out, key=key)
 
 
-def _watchlist(db_path: Path, since_ms: int, refresh: int, focus: str) -> None:
+def _watchlist(db_path: Path, since_ms: int, refresh: int, focus: str, anchor_ms: int = 0) -> None:
     @st.fragment(run_every=every(refresh))
     def watch() -> None:
         pulse(db_path, refresh, "pulse_watchlist")
-        d = D.load_core(str(db_path), D.version(db_path), since_ms)
+        d = D.load_core(str(db_path), D.version(db_path), since_ms, anchor_ms)
         if d["pairs"].empty:
             return
         rows = D.pair_rows(d, D.session_cfg(d))
@@ -318,7 +334,8 @@ def status_strip(d: dict, ctx: Ctx, curve: pd.Series, rows: pd.DataFrame, capita
     n_open = int((rows["side"] != 0).sum())
     st.html(
         f'<div class="strip">{bot}{mode}'
-        f'<span><span class="k">Equity</span><b>{total:,.2f}</b> {signed(100 * (total / capital - 1), "{:+.2f}%")}</span>'
+        f'<span><span class="k">Equity{" · since inception" if ctx.anchor_ms else ""}</span><b>{total:,.2f}</b> '
+        f'{signed(100 * (total / capital - 1), "{:+.2f}%")}</span>'
         f'<span><span class="k">Today</span>{signed(total - day0)}</span>'
         f'<span><span class="k">Open</span><b>{n_open}</b> / {len(rows)}</span>'
         f'<span><span class="k">Next bar</span><b>{nxt // 60000:02d}:{nxt // 1000 % 60:02d}</b></span>'
